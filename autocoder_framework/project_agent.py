@@ -367,8 +367,6 @@ def _generate_files(project_name, message, target, memory, review_feedback=None)
         review_feedback=review_feedback,
     )
     files = _validate_file_proposal(target, generated.get("files", []))
-    if not files:
-        raise AgentBuildError("OpenAI did not return any files. Try the request again with more detail.")
     return generated, files
 
 
@@ -469,9 +467,11 @@ Only list a requirement in retire_requirement_ids when the current user explicit
     except json.JSONDecodeError as exc:
         raise AgentBuildError(f"OpenAI returned invalid app JSON. Raw output:\n{output_text}") from exc
 
-    files = data.get("files", [])
+    files = data.get("files", []) if isinstance(data, dict) else []
     if not isinstance(files, list):
         raise AgentBuildError(f"OpenAI returned JSON without a valid files array:\n{json.dumps(data, indent=2)}")
+    if not files:
+        raise AgentBuildError(_no_files_error(data, response_data))
 
     return {
         "files": files,
@@ -479,6 +479,36 @@ Only list a requirement in retire_requirement_ids when the current user explicit
         "memory": data.get("memory", {}),
         "model": response_data.get("model", model),
     }
+
+
+def _no_files_error(data, response_data):
+    """Explain why a parsed OpenAI answer has no files and include its JSON."""
+    if not isinstance(data, dict):
+        description = f'The answer is a JSON {type(data).__name__} instead of an object with a "files" array.'
+    elif "files" not in data:
+        keys = ", ".join(data) or "none"
+        description = f'The answer has no "files" field. Fields returned: {keys}.'
+    else:
+        description = (
+            'The answer has an empty "files" array, so the model proposed no file changes. '
+            "It may consider the request already done, need more detail, or be unable to do it."
+        )
+
+    reply = data.get("reply") if isinstance(data, dict) else None
+    reply = reply.strip() if isinstance(reply, str) else ""
+    metadata = {
+        key: response_data.get(key)
+        for key in ("id", "status", "model", "incomplete_details", "error", "usage")
+    }
+    sections = [
+        "OpenAI did not return any files. No source files were changed.",
+        f"Description: {description}",
+    ]
+    if reply:
+        sections.append(f"Model explanation: {reply}")
+    sections.append(f"Response JSON:\n{json.dumps(data, indent=2, ensure_ascii=False)}")
+    sections.append(f"API response details:\n{json.dumps(metadata, indent=2, ensure_ascii=False)}")
+    return "\n\n".join(sections)
 
 
 def _run_openai_background_prompt(project_name, api_key, request_payload, request_event):
