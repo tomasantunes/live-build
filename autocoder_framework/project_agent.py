@@ -28,33 +28,6 @@ OPENAI_API_LOG = LOG_DIR / "openai_api.log"
 PROJECT_MEMORY_DIR = LOG_DIR / "project_memory"
 PROJECT_REVISION_DIR = LOG_DIR / "project_revisions"
 
-# The old context builder stopped after the first 24k characters and only kept
-# the beginning of each file. That frequently omitted the implementation being
-# changed (for example, an export handler near the end of backend.py).
-MAX_CONTEXT_CHARS = 72000
-MAX_FILE_CONTEXT_CHARS = 30000
-MAX_MEMORY_CONTEXT_CHARS = 24000
-MAX_RECOVERY_CONTEXT_CHARS = 36000
-MAX_REVIEW_CONTEXT_CHARS = 120000
-MAX_HISTORY_ENTRIES_IN_CONTEXT = 40
-MAX_SOURCE_FILE_BYTES = 1000000
-SAFE_FILE_PATTERN = re.compile(r"^[a-zA-Z0-9._\-/]+$")
-OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
-DEFAULT_MODEL = "gpt-4.1-mini"
-DEFAULT_OPENAI_REQUEST_TIMEOUT_SECONDS = 45
-DEFAULT_OPENAI_POLL_INTERVAL_SECONDS = 2
-DEFAULT_OPENAI_BACKGROUND_TIMEOUT_SECONDS = 600
-DEFAULT_REGRESSION_REPAIR_ATTEMPTS = 1
-_APP_PROCESSES = {}
-_ACTIVE_APP_NAME = None
-_PROJECT_LOCKS = {}
-_PROJECT_LOCKS_GUARD = threading.Lock()
-
-
-class AgentBuildError(Exception):
-    pass
-
-
 if load_dotenv:
     load_dotenv(ROOT / ".env")
 else:
@@ -66,6 +39,54 @@ else:
                 continue
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def _env_int(name, default):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def _env_float(name, default):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+# The old context builder stopped after the first 24k characters and only kept
+# the beginning of each file. That frequently omitted the implementation being
+# changed (for example, an export handler near the end of backend.py).
+# Every value below can be overridden from .env (see .env.base).
+MAX_CONTEXT_CHARS = _env_int("OPENAI_CONTEXT_MAX_CHARS", 72000)
+MAX_FILE_CONTEXT_CHARS = _env_int("OPENAI_FILE_CONTEXT_MAX_CHARS", 30000)
+MAX_MEMORY_CONTEXT_CHARS = _env_int("OPENAI_MEMORY_CONTEXT_MAX_CHARS", 24000)
+MAX_RECOVERY_CONTEXT_CHARS = _env_int("OPENAI_RECOVERY_CONTEXT_MAX_CHARS", 36000)
+MAX_REVIEW_CONTEXT_CHARS = _env_int("OPENAI_REVIEW_CONTEXT_MAX_CHARS", 120000)
+MAX_HISTORY_ENTRIES_IN_CONTEXT = _env_int("MAX_HISTORY_ENTRIES_IN_CONTEXT", 40)
+MAX_SOURCE_FILE_BYTES = _env_int("MAX_SOURCE_FILE_BYTES", 1000000)
+SAFE_FILE_PATTERN = re.compile(os.getenv("SAFE_FILE_PATTERN", "").strip() or r"^[a-zA-Z0-9._\-/]+$")
+OPENAI_RESPONSES_URL = os.getenv("OPENAI_RESPONSES_URL", "").strip() or "https://api.openai.com/v1/responses"
+DEFAULT_MODEL = os.getenv("OPENAI_DEFAULT_MODEL", "").strip() or "gpt-4.1-mini"
+DEFAULT_OPENAI_REQUEST_TIMEOUT_SECONDS = _env_int("OPENAI_REQUEST_TIMEOUT_SECONDS", 45)
+DEFAULT_OPENAI_POLL_INTERVAL_SECONDS = _env_float("OPENAI_POLL_INTERVAL_SECONDS", 2)
+DEFAULT_OPENAI_BACKGROUND_TIMEOUT_SECONDS = _env_int("OPENAI_BACKGROUND_TIMEOUT_SECONDS", 600)
+DEFAULT_REGRESSION_REPAIR_ATTEMPTS = _env_int("OPENAI_REGRESSION_REPAIR_ATTEMPTS", 1)
+_APP_PROCESSES = {}
+_ACTIVE_APP_NAME = None
+_PROJECT_LOCKS = {}
+_PROJECT_LOCKS_GUARD = threading.Lock()
+
+
+class AgentBuildError(Exception):
+    pass
 
 
 def sanitize_project_name(name):
@@ -640,26 +661,6 @@ def _openai_json_request(project_name, api_key, url, method, payload=None, event
         raise AgentBuildError("The connection to OpenAI timed out before the request could be completed. Try again.") from exc
     except json.JSONDecodeError as exc:
         raise AgentBuildError(f"OpenAI returned non-JSON response:\n{raw_response}") from exc
-
-
-def _env_int(name, default):
-    value = os.getenv(name, "").strip()
-    if not value:
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        return default
-
-
-def _env_float(name, default):
-    value = os.getenv(name, "").strip()
-    if not value:
-        return default
-    try:
-        return float(value)
-    except ValueError:
-        return default
 
 
 def _env_bool(name, default):
