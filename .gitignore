@@ -1,2 +1,40 @@
+# --- Environment / secrets ---
 .env
+.env.*
+*.env
+!.env.base
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.*
+credentials*.json
+
+# --- Logs ---
+logs/*
+!logs/chat_jobs/
+logs/chat_jobs/*
+!logs/chat_jobs/.gitignore
+*.log
+
+# --- Runtime / user data ---
+generated_apps/
+published_apps/
+shared_access.json
+*.db
+*.sqlite
+*.sqlite3
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# --- OS / editor ---
 .DS_Store
+.idea/
+.vscode/
