@@ -22,6 +22,8 @@ logs/chat_jobs/*
 generated_apps/
 published_apps/
 shared_access.json
+model_settings.json
+model_settings.tmp
 *.db
 *.sqlite
 *.sqlite3

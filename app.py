@@ -45,6 +45,7 @@ from autocoder_framework.project_agent import (
 )
 
 import shared_access
+from autocoder_framework import model_settings
 
 try:
     from bson import ObjectId
@@ -178,6 +179,46 @@ def analytics():
         projects=list_projects(),
         auth_user=session.get("auth_user"),
         analytics=_analytics_snapshot(),
+    )
+
+
+@app.get("/settings")
+def settings():
+    saved = model_settings.load_settings()
+    return render_template(
+        "settings.html",
+        projects=list_projects(),
+        auth_user=session.get("auth_user"),
+        models=list(model_settings.MODEL_CHOICES),
+        provider_labels={
+            name: model_settings.PROVIDER_LABELS[choice["provider"]]
+            for name, choice in model_settings.MODEL_CHOICES.items()
+        },
+        selected_model=saved["model"],
+        saved_keys={name: model_settings.masked_key(key) for name, key in saved["api_keys"].items()},
+    )
+
+
+@app.post("/api/settings")
+def save_settings():
+    payload = request.get_json(silent=True) or {}
+    model = str(payload.get("model") or "").strip()
+    api_keys = payload.get("api_keys") if isinstance(payload.get("api_keys"), dict) else {}
+    remove_keys = payload.get("remove_keys") if isinstance(payload.get("remove_keys"), list) else []
+
+    try:
+        saved = model_settings.save_settings(model, api_keys, [str(name) for name in remove_keys])
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"Could not save settings: {exc}"}), 500
+
+    return jsonify(
+        {
+            "ok": True,
+            "model": saved["model"],
+            "saved_keys": {name: model_settings.masked_key(key) for name, key in saved["api_keys"].items()},
+        }
     )
 
 
