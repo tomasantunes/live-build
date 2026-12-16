@@ -641,7 +641,11 @@ def _analytics_snapshot():
 def _run_chat_job(job_id, project_name, message):
     _update_chat_job(job_id, status="running")
     try:
-        result = apply_agent_message(project_name, message)
+        result = apply_agent_message(
+            project_name,
+            message,
+            on_progress=lambda text: _update_chat_job(job_id, progress=text),
+        )
     except AgentBuildError as exc:
         _update_chat_job(job_id, ok=False, status="failed", error=str(exc))
     except Exception as exc:

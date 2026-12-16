@@ -208,8 +208,16 @@
       $("#chatLog").append(message).scrollTop($("#chatLog")[0].scrollHeight);
     }
 
+    let loadingTimer = null;
+
+    function formatElapsed(startedAt) {
+      const seconds = Math.floor((Date.now() - startedAt) / 1000);
+      return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    }
+
     function showLoadingMessage() {
       removeLoadingMessage();
+      const startedAt = Date.now();
       const message = $("<div>")
         .attr("id", "loadingMessage")
         .addClass("message agent loading")
@@ -218,12 +226,23 @@
             role: "status",
             "aria-hidden": "true"
           }),
-          $("<span>").text("Waiting for the agent...")
+          $("<span>").attr("id", "loadingText").text("Waiting for the agent..."),
+          $("<span>").attr({ id: "loadingElapsed", "aria-hidden": "true" }).text("0:00")
         );
       $("#chatLog").append(message).scrollTop($("#chatLog")[0].scrollHeight);
+      loadingTimer = window.setInterval(function () {
+        $("#loadingElapsed").text(formatElapsed(startedAt));
+      }, 1000);
+    }
+
+    function updateLoadingMessage(text) {
+      if (text && $("#loadingText").text() !== text) {
+        $("#loadingText").text(text);
+      }
     }
 
     function removeLoadingMessage() {
+      window.clearInterval(loadingTimer);
       $("#loadingMessage").remove();
     }
 
@@ -278,6 +297,7 @@
           finishChatRequest();
           return;
         }
+        updateLoadingMessage(job.progress);
         window.setTimeout(function () {
           pollChatJob(jobId);
         }, 2000);

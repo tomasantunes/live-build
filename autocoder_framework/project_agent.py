@@ -110,7 +110,18 @@ def _project_lock(project_name):
         return _PROJECT_LOCKS.setdefault(name, threading.RLock())
 
 
-def apply_agent_message(project_name, message):
+def _report_progress(on_progress, text):
+    """Send a progress update; a failing callback must never abort the build."""
+    if on_progress is None:
+        return
+    try:
+        on_progress(text)
+    except Exception as exc:
+        print(f"Could not report agent progress: {exc}", file=sys.stderr)
+
+
+def apply_agent_message(project_name, message, on_progress=None):
+    """Build or edit an app. on_progress, if given, is called with a short status text at each step."""
     name = sanitize_project_name(project_name)
     if not name:
         raise AgentBuildError("Write an app name first.")
@@ -119,12 +130,13 @@ def apply_agent_message(project_name, message):
     # request from generating against stale files while the first is still
     # writing its result.
     with _project_lock(name):
-        return _apply_agent_message_locked(name, message)
+        return _apply_agent_message_locked(name, message, on_progress)
 
 
-def _apply_agent_message_locked(name, message):
+def _apply_agent_message_locked(name, message, on_progress=None):
     target = project_dir(name)
     memory = _load_project_memory(name)
+    _report_progress(on_progress, "Writing the code...")
     generated, files = _generate_files(name, message, target, memory)
     review = None
 
@@ -136,6 +148,7 @@ def _apply_agent_message_locked(name, message):
         attempts = max(0, attempts)
 
         for attempt in range(attempts + 1):
+            _report_progress(on_progress, "Checking that existing features still work...")
             review = _review_proposal(name, message, target, memory, files)
             if review["approved"]:
                 break
@@ -147,6 +160,7 @@ def _apply_agent_message_locked(name, message):
                     f"It found: {issues}"
                 )
 
+            _report_progress(on_progress, "Fixing issues found in the check...")
             generated, files = _generate_files(
                 name,
                 message,
@@ -158,6 +172,7 @@ def _apply_agent_message_locked(name, message):
     if not _files_that_would_change(target, files):
         raise AgentBuildError("The proposed edit does not change any source files. Nothing was changed.")
 
+    _report_progress(on_progress, "Saving files...")
     revision = _snapshot_project(name, target) if target.exists() else None
     target.mkdir(parents=True, exist_ok=True)
     changed = _write_files(target, files)
