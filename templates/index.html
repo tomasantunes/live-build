@@ -67,6 +67,57 @@
       color: #526071;
     }
 
+    .chat-composer {
+      background: #ffffff;
+      border: 1px solid #d9e0ea;
+      border-radius: 8px;
+      padding: 10px;
+    }
+
+    .chat-composer.drag-over {
+      border-color: #0d6efd;
+      box-shadow: 0 0 0 3px rgba(13, 110, 253, 0.2);
+    }
+
+    .attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .attachments img {
+      width: 72px;
+      height: 72px;
+      object-fit: cover;
+      border: 1px solid #c5cfdb;
+      border-radius: 6px;
+      background: #ffffff;
+      display: block;
+    }
+
+    .attachment {
+      position: relative;
+    }
+
+    .attachment button {
+      position: absolute;
+      top: -8px;
+      right: -8px;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: 2px solid #ffffff;
+      border-radius: 50%;
+      background: #202833;
+      color: #ffffff;
+      font-size: 14px;
+      line-height: 1;
+    }
+
+    .message .attachments {
+      margin-top: 8px;
+    }
+
     .project-list {
       font-size: 0.92rem;
       color: #cbd5e1;
@@ -116,6 +167,7 @@
         <button id="shareButton" class="btn btn-info flex-grow-1" type="button">Share</button>
       </div>
       <a class="btn btn-outline-light w-100 mb-4" href="{{ url_for('analytics') }}">Analytics</a>
+      <a class="btn btn-outline-light w-100 mb-4" href="{{ url_for('settings') }}">Settings</a>
 
       <div class="small text-uppercase text-secondary fw-bold mb-2">Projects</div>
       <div class="project-list d-grid gap-1">
@@ -155,9 +207,16 @@
         <div class="message agent">Write an app name, describe what to build, and send the first message.</div>
       </section>
 
-      <form id="chatForm" class="input-group">
-        <textarea id="messageInput" class="form-control" rows="2" placeholder="Build a dashboard for tracking freelance invoices..."></textarea>
-        <button id="sendButton" class="btn btn-primary px-4" type="submit">Send</button>
+      <form id="chatForm" class="chat-composer">
+        <div id="attachmentError" class="small text-danger mb-2 d-none" role="alert"></div>
+        <div id="attachmentPreview" class="attachments mb-2 pt-2 d-none"></div>
+        <textarea id="messageInput" class="form-control mb-2" rows="2" aria-label="Message" placeholder="Build a dashboard for tracking freelance invoices..."></textarea>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <input id="screenshotInput" class="d-none" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple>
+          <button id="attachButton" class="btn btn-outline-secondary" type="button">Attach screenshots</button>
+          <span id="attachmentCount" class="small text-secondary" aria-live="polite">Up to {{ max_screenshots }}. You can also paste or drop them here.</span>
+          <button id="sendButton" class="btn btn-primary px-4 ms-auto" type="submit">Send</button>
+        </div>
       </form>
     </main>
   </div>
@@ -203,10 +262,97 @@
   <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script>
-    function appendMessage(role, text) {
+    function appendMessage(role, text, screenshots) {
       const message = $("<div>").addClass("message").addClass(role).text(text);
+      if (screenshots && screenshots.length) {
+        message.append($("<div>").addClass("attachments").append(screenshots.map(function (screenshot) {
+          return $("<a>").attr({ href: screenshot.url, target: "_blank" })
+            .append($("<img>").attr({ src: screenshot.url, alt: screenshot.file.name }));
+        })));
+      }
       $("#chatLog").append(message).scrollTop($("#chatLog")[0].scrollHeight);
     }
+
+    const MAX_SCREENSHOTS = {{ max_screenshots }};
+    const MAX_SCREENSHOT_BYTES = {{ max_screenshot_bytes }};
+    const SCREENSHOT_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    const ATTACHMENT_HINT = $("#attachmentCount").text();
+    let attachments = [];
+
+    function showAttachmentError(text) {
+      $("#attachmentError").text(text).toggleClass("d-none", !text);
+    }
+
+    function renderAttachments() {
+      const preview = $("#attachmentPreview").empty().toggleClass("d-none", !attachments.length);
+      attachments.forEach(function (attachment) {
+        preview.append(
+          $("<div>").addClass("attachment").append(
+            $("<img>").attr({ src: attachment.url, alt: attachment.file.name, title: attachment.file.name }),
+            $("<button>").attr({ type: "button", "aria-label": "Remove " + attachment.file.name }).text("\u00d7")
+              .on("click", function () {
+                URL.revokeObjectURL(attachment.url);
+                attachments = attachments.filter(function (item) { return item !== attachment; });
+                showAttachmentError("");
+                renderAttachments();
+              })
+          )
+        );
+      });
+      $("#attachmentCount").text(attachments.length ? attachments.length + " of " + MAX_SCREENSHOTS + " screenshots" : ATTACHMENT_HINT);
+      $("#attachButton").prop("disabled", attachments.length >= MAX_SCREENSHOTS);
+    }
+
+    function addScreenshots(files) {
+      const problems = [];
+      let overLimit = false;
+      Array.from(files).forEach(function (file) {
+        if (!SCREENSHOT_TYPES.includes(file.type)) {
+          problems.push(file.name + " is not a PNG, JPEG, WebP or GIF image.");
+        } else if (file.size > MAX_SCREENSHOT_BYTES) {
+          problems.push(file.name + " is larger than " + Math.floor(MAX_SCREENSHOT_BYTES / 1048576) + " MB.");
+        } else if (attachments.length >= MAX_SCREENSHOTS) {
+          overLimit = true;
+        } else {
+          attachments.push({ file: file, url: URL.createObjectURL(file) });
+        }
+      });
+      if (overLimit) {
+        problems.push("Only " + MAX_SCREENSHOTS + " screenshots can be sent per message. The extra ones were not added.");
+      }
+      showAttachmentError(problems.join(" "));
+      renderAttachments();
+    }
+
+    $("#attachButton").on("click", function () {
+      $("#screenshotInput").trigger("click");
+    });
+
+    $("#screenshotInput").on("change", function () {
+      addScreenshots(this.files);
+      this.value = "";
+    });
+
+    $("#messageInput").on("paste", function (event) {
+      const clipboard = event.originalEvent.clipboardData;
+      // Copied rich text can carry an image of itself; keep pasting that as text.
+      if (clipboard && clipboard.files.length && !clipboard.types.includes("text/plain")) {
+        event.preventDefault();
+        addScreenshots(clipboard.files);
+      }
+    });
+
+    $("#chatForm").on("dragover drop dragleave", function (event) {
+      const transfer = event.originalEvent.dataTransfer;
+      if (!transfer || !Array.from(transfer.types).includes("Files")) {
+        return;
+      }
+      event.preventDefault();
+      $(this).toggleClass("drag-over", event.type === "dragover");
+      if (event.type === "drop") {
+        addScreenshots(transfer.files);
+      }
+    });
 
     let loadingTimer = null;
 
@@ -311,6 +457,9 @@
       if (xhr.responseJSON && xhr.responseJSON.error) {
         return xhr.responseJSON.error;
       }
+      if (xhr.status === 413) {
+        return "The server rejected the upload because it is too large. Send fewer or smaller screenshots, or raise the web server's upload limit (client_max_body_size in Nginx).";
+      }
       if (xhr.responseText) {
         return xhr.responseText;
       }
@@ -362,21 +511,33 @@
 
       const name = projectName();
       const message = $("#messageInput").val().trim();
-      if (!name || !message) {
-        appendMessage("agent", "Write an app name and a message first.");
+      if (!name || (!message && !attachments.length)) {
+        appendMessage("agent", "Write an app name, and a message or a screenshot first.");
         return;
       }
 
-      appendMessage("user", message);
+      const sent = attachments;
+      const formData = new FormData();
+      formData.append("project_name", name);
+      formData.append("message", message);
+      sent.forEach(function (attachment) {
+        formData.append("screenshots", attachment.file, attachment.file.name);
+      });
+
+      appendMessage("user", message, sent);
       $("#messageInput").val("");
+      attachments = [];
+      showAttachmentError("");
+      renderAttachments();
       setBusy(true);
       showLoadingMessage();
 
       $.ajax({
         url: "/api/chat",
         method: "POST",
-        contentType: "application/json",
-        data: JSON.stringify({ project_name: name, message }),
+        contentType: false,
+        processData: false,
+        data: formData,
       }).done(function (response) {
         if (response.job_id) {
           pollChatJob(response.job_id);
@@ -385,6 +546,12 @@
         handleChatResult(response);
       }).fail(function (xhr) {
         appendMessage("agent", errorText(xhr, "The agent could not update the project."));
+        // Nothing was accepted, so give the draft back unless a new one was started.
+        if (!$("#messageInput").val() && !attachments.length) {
+          $("#messageInput").val(message);
+          attachments = sent.slice();
+          renderAttachments();
+        }
         finishChatRequest();
       });
     });
