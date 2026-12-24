@@ -18,3 +18,9 @@ Attach, paste or drop up to 10 screenshots (PNG, JPEG, WebP or GIF, 7 MB each) i
 `deepseek-v4-pro` and `abliterated-model-large-v2` cannot read images. With those, set `OPENAI_VISION_MODEL` in `.env`: that OpenAI model reads the screenshots, and the chosen model writes the code from its report.
 
 The images are sent to the provider of the model that reads them and are not saved on the server. The text report about them is kept in the project's memory.
+
+## API documentation search
+
+Before writing code, the agent asks the model whether the request needs API documentation. If it does, the agent searches DuckDuckGo, reads the best pages and gives them to the model. The reply lists the pages it read, or says when it could not read them. To use a specific page, paste its address in the message.
+
+This adds one short model call to every request. Set `API_DOCS_SEARCH=0` in `.env` to turn it off.
