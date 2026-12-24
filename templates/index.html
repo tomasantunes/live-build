@@ -116,7 +116,8 @@
         <button id="shareButton" class="btn btn-info flex-grow-1" type="button">Share</button>
       </div>
       <a class="btn btn-outline-light w-100 mb-4" href="{{ url_for('analytics') }}">Analytics</a>
-
+      <a class="btn btn-outline-light w-100 mb-4" href="{{ url_for('settings') }}">Settings</a>
+      
       <div class="small text-uppercase text-secondary fw-bold mb-2">Projects</div>
       <div class="project-list d-grid gap-1">
         {% for project in projects %}
