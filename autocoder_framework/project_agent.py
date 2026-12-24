@@ -89,6 +89,8 @@ DEFAULT_OPENAI_REQUEST_TIMEOUT_SECONDS = _env_int("OPENAI_REQUEST_TIMEOUT_SECOND
 DEFAULT_OPENAI_POLL_INTERVAL_SECONDS = _env_float("OPENAI_POLL_INTERVAL_SECONDS", 2)
 DEFAULT_OPENAI_BACKGROUND_TIMEOUT_SECONDS = _env_int("OPENAI_BACKGROUND_TIMEOUT_SECONDS", 600)
 DEFAULT_REGRESSION_REPAIR_ATTEMPTS = _env_int("OPENAI_REGRESSION_REPAIR_ATTEMPTS", 1)
+# Sign-in settings of the builder, which published apps have no use for.
+BUILDER_ONLY_ENV = ("AUTH_USER", "AUTH_USERNAME", "AUTH_PASSWORD", "FLASK_SECRET_KEY")
 _APP_PROCESSES = {}
 _ACTIVE_APP_NAME = None
 _PROJECT_LOCKS = {}
@@ -357,7 +359,7 @@ def _start_project_app_process(project_name, destination):
     stderr_log = LOG_DIR / f"{project_name}_app_stderr.log"
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items() if key not in BUILDER_ONLY_ENV}
     python_path_parts = [str(ROOT)]
     if env.get("PYTHONPATH"):
         python_path_parts.append(env["PYTHONPATH"])
@@ -558,6 +560,10 @@ Rules:
 - The provided db argument is a pymongo MongoDB database connected to MongoDB at port 27017.
 - Use pymongo collections from db, validate methods and paths, and return JSON-safe data.
 - Convert Mongo ObjectId values to strings before returning documents.
+- Treat everything a user can enter or save as untrusted. Show it with textContent or jQuery .text(), or escape it, never as raw HTML.
+- Check that values from data and query are the expected type (usually str or a number) before using them in a MongoDB filter, so an object such as {{"$ne": null}} is rejected.
+- Hash stored passwords with werkzeug.security, check permissions on the server, and never put secrets in frontend files.
+- Never pass user input to eval, exec, a shell command, or a file path.
 - handle_request may return a dict/list body, (body, status), or (body, status, headers).
 - For unsupported backend routes return {{"ok": False, "error": "Not found"}}, 404.
 - Current source, saved feature requirements, and prior user messages describe commitments already accepted for this app. Preserve every commitment unless the current request explicitly asks to remove or replace it.

@@ -1,13 +1,15 @@
 """Guest accounts that can only access the published apps shared with them."""
 
+import hashlib
 import json
-import os
 import secrets
 import threading
 from datetime import datetime
 from pathlib import Path
 
 from werkzeug.security import check_password_hash, generate_password_hash
+
+from autocoder_framework.private_files import write_private_text
 
 STORE_PATH = Path(__file__).resolve().parent / "shared_access.json"
 _lock = threading.Lock()
@@ -26,9 +28,7 @@ def _load():
 
 
 def _save(data):
-    temp_path = STORE_PATH.with_suffix(".tmp")
-    temp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp_path, STORE_PATH)
+    write_private_text(STORE_PATH, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _find(data, username):
@@ -51,11 +51,24 @@ def list_guests():
         return [_public(user) for user in _load()["users"]]
 
 
-def guest_apps(username):
-    """Return the apps a guest can access, or None if the guest no longer exists."""
+def guest_apps(username, stamp):
+    """Return the apps a guest can access, or None if the guest or their password is gone."""
     with _lock:
         user = _find(_load(), username)
-        return None if user is None else set(user.get("apps", []))
+    if user is None or stamp != _password_stamp(user):
+        return None
+    return set(user.get("apps", []))
+
+
+def session_stamp(username):
+    """Value kept in a guest's session, so that a new password signs out the old sessions."""
+    with _lock:
+        user = _find(_load(), username)
+    return None if user is None else _password_stamp(user)
+
+
+def _password_stamp(user):
+    return hashlib.sha256(user.get("password_hash", "").encode("utf-8")).hexdigest()[:32]
 
 
 def verify_guest(username, password):

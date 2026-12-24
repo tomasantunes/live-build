@@ -24,6 +24,8 @@ published_apps/
 shared_access.json
 model_settings.json
 model_settings.tmp
+.session_secret
+.*.tmp
 *.db
 *.sqlite
 *.sqlite3

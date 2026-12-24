@@ -5,6 +5,8 @@ import os
 import threading
 from pathlib import Path
 
+from autocoder_framework.private_files import write_private_text
+
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_PATH = ROOT / "model_settings.json"
 
@@ -68,9 +70,7 @@ def save_settings(model, key_updates, keys_to_remove):
             if name in MODEL_CHOICES and value:
                 settings["api_keys"][name] = value
 
-        temp_path = SETTINGS_PATH.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-        os.replace(temp_path, SETTINGS_PATH)
+        write_private_text(SETTINGS_PATH, json.dumps(settings, indent=2))
     return settings
 
 

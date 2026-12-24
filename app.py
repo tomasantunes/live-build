@@ -1,8 +1,12 @@
+import hashlib
+import hmac
+import http.client
 import importlib.util
 import io
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +19,7 @@ from pathlib import Path
 from flask import (
     Flask,
     Response,
+    abort,
     jsonify,
     redirect,
     render_template,
@@ -46,6 +51,7 @@ from autocoder_framework.project_agent import (
 
 import shared_access
 from autocoder_framework import model_settings
+from autocoder_framework.private_files import load_or_create_secret, restrict_to_owner
 from autocoder_framework.screenshots import (
     MAX_CHAT_REQUEST_BYTES,
     MAX_SCREENSHOT_BYTES,
@@ -65,14 +71,97 @@ except ImportError:  # pragma: no cover - depends on local runtime
 if load_dotenv:
     load_dotenv(Path(__file__).resolve().parent / ".env")
 
+SESSION_COOKIE = "livebuild_session"
+SESSION_SECRET_PATH = Path(__file__).resolve().parent / ".session_secret"
+
+
+def _session_key():
+    """Key that signs sessions. It includes the sign-in settings, so changing them signs everyone out."""
+    secret = os.getenv("FLASK_SECRET_KEY") or load_or_create_secret(SESSION_SECRET_PATH)
+    username = os.getenv("AUTH_USER", os.getenv("AUTH_USERNAME", ""))
+    credentials = json.dumps([username, os.getenv("AUTH_PASSWORD", "")])
+    return hmac.new(secret.encode("utf-8"), credentials.encode("utf-8"), hashlib.sha256).digest()
+
+
+for private_path in (model_settings.SETTINGS_PATH, shared_access.STORE_PATH):
+    restrict_to_owner(private_path)
+
+
+def _env_flag(name):
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY") or os.getenv("AUTH_PASSWORD") or os.urandom(32)
+app.secret_key = _session_key()
+app.config.update(
+    # Not Flask's default name, which published apps with their own sessions use.
+    SESSION_COOKIE_NAME=SESSION_COOKIE,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=_env_flag("SESSION_COOKIE_SECURE"),
+    MAX_CONTENT_LENGTH=MAX_CHAT_REQUEST_BYTES,
+)
 _backend_cache = {}
 _mongo_client = None
 _chat_jobs = {}
 _chat_jobs_lock = threading.Lock()
 CHAT_JOBS_DIR = LOG_DIR / "chat_jobs"
 SCREENSHOTS_ONLY_MESSAGE = "Look at the attached screenshots of the app and fix the problems they show."
+
+
+# Failed sign-ins allowed per address before it has to wait. Counted per worker process.
+MAX_LOGIN_FAILURES = 10
+LOGIN_FAILURE_WINDOW_SECONDS = 300
+_login_failures = {}
+_login_failures_lock = threading.Lock()
+
+
+def _login_blocked():
+    cutoff = time.monotonic() - LOGIN_FAILURE_WINDOW_SECONDS
+    with _login_failures_lock:
+        recent = [moment for moment in _login_failures.get(request.remote_addr, []) if moment > cutoff]
+        return len(recent) >= MAX_LOGIN_FAILURES
+
+
+def _record_login_failure():
+    now = time.monotonic()
+    cutoff = now - LOGIN_FAILURE_WINDOW_SECONDS
+    with _login_failures_lock:
+        for address in [key for key, moments in _login_failures.items() if moments[-1] <= cutoff]:
+            del _login_failures[address]
+        moments = _login_failures.setdefault(request.remote_addr, [])
+        moments.append(now)
+        del moments[:-MAX_LOGIN_FAILURES]
+
+
+def _same_text(left, right):
+    # compare_digest only accepts non-ASCII text as bytes.
+    return compare_digest(left.encode("utf-8", "replace"), right.encode("utf-8", "replace"))
+
+
+@app.before_request
+def reject_cross_site_requests():
+    """Stop other websites from using the signed-in user's browser to change things here."""
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return None
+
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site:
+        allowed = fetch_site in {"same-origin", "none"}
+    else:
+        # Browsers leave Sec-Fetch-Site out on plain HTTP. Tools such as curl send neither header.
+        origin = request.headers.get("Origin")
+        hosts = {request.host.lower(), request.headers.get("X-Forwarded-Host", request.host).lower()}
+        allowed = not origin or urllib.parse.urlparse(origin).netloc.lower() in hosts
+    if allowed:
+        return None
+    return jsonify({"ok": False, "error": "Requests from other websites are not allowed."}), 403
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
 
 
 @app.before_request
@@ -83,8 +172,14 @@ def require_authentication():
     if not _auth_configured():
         return _auth_setup_required()
 
-    if _is_authenticated() or _has_valid_basic_auth():
+    if _is_authenticated():
         return None
+    if request.authorization and request.authorization.type == "basic":
+        if _login_blocked():
+            return jsonify({"ok": False, "error": "Too many failed sign-ins. Try again in a few minutes."}), 429
+        if _has_valid_basic_auth():
+            return None
+        _record_login_failure()
 
     allowed_apps = _current_guest_apps()
     if allowed_apps is not None:
@@ -100,7 +195,7 @@ def _current_guest_apps():
     """Apps the signed-in guest may access, or None when the session is not a valid guest."""
     if session.get("role") != "guest":
         return None
-    apps = shared_access.guest_apps(session.get("auth_user", ""))
+    apps = shared_access.guest_apps(session.get("auth_user", ""), session.get("guest_stamp"))
     if apps is None:
         session.clear()
     return apps
@@ -137,12 +232,22 @@ def login_submit():
     if not _auth_configured():
         return render_template("login.html", auth_configured=False), 503
 
+    if _login_blocked():
+        return (
+            render_template(
+                "login.html",
+                auth_configured=True,
+                error="Too many failed sign-ins. Try again in a few minutes.",
+            ),
+            429,
+        )
+
     username = request.form.get("username", "")
     password = request.form.get("password", "")
     expected_user, expected_password = _auth_credentials()
 
-    valid_user = compare_digest(username, expected_user)
-    valid_password = compare_digest(password, expected_password)
+    valid_user = _same_text(username, expected_user)
+    valid_password = _same_text(password, expected_password)
     next_url = _safe_next_url(request.form.get("next") or request.args.get("next"))
 
     if valid_user and valid_password:
@@ -156,8 +261,10 @@ def login_submit():
         session.clear()
         session["role"] = "guest"
         session["auth_user"] = username
+        session["guest_stamp"] = shared_access.session_stamp(username)
         return redirect(next_url)
 
+    _record_login_failure()
     return (
         render_template(
             "login.html",
@@ -266,8 +373,8 @@ def _has_valid_basic_auth():
         return False
 
     expected_user, expected_password = _auth_credentials()
-    valid_user = compare_digest(auth.username or "", expected_user)
-    valid_password = compare_digest(auth.password or "", expected_password)
+    valid_user = _same_text(auth.username or "", expected_user)
+    valid_password = _same_text(auth.password or "", expected_password)
     return valid_user and valid_password
 
 
@@ -502,7 +609,8 @@ def serve_app_backend(project_name, api_path):
         return jsonify({"ok": False, "error": "Invalid project name."}), 400
 
     try:
-        backend = _load_project_backend(project_name)
+        # Guests only reach what was published, never the draft being edited.
+        backend = _load_project_backend(project_name, allow_draft=session.get("role") != "guest")
     except FileNotFoundError:
         return jsonify({"ok": False, "error": "This app has no backend.py."}), 404
     except Exception as exc:
@@ -519,7 +627,7 @@ def serve_app_backend(project_name, api_path):
             data=request.get_json(silent=True),
             query=request.args.to_dict(flat=False),
             db=_mongo_database(project_name),
-            headers=dict(request.headers),
+            headers=dict(_headers_for_app()),
         )
     except Exception as exc:
         return jsonify({"ok": False, "error": f"Backend error: {exc}"}), 500
@@ -529,18 +637,18 @@ def serve_app_backend(project_name, api_path):
 
 @app.route("/api/<path:api_path>", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 def proxy_active_published_app_api(api_path):
-    backend = _published_app_backend_for_request()
+    backend = _published_app_backend_for_request(allow_active_fallback=session.get("role") != "guest")
     if not backend:
         return jsonify({"ok": False, "error": "No published Python app backend is running."}), 404
 
     query = request.query_string.decode("utf-8")
-    target_url = f"{backend['base_url']}/api/{api_path}"
+    target_url = f"{backend['base_url']}/api/{urllib.parse.quote(api_path)}"
     if query:
         target_url += f"?{query}"
 
     headers = {
         key: value
-        for key, value in request.headers.items()
+        for key, value in _headers_for_app()
         if key.lower() not in {"host", "content-length", "connection"}
     }
     proxy_request = urllib.request.Request(
@@ -551,20 +659,45 @@ def proxy_active_published_app_api(api_path):
     )
 
     try:
-        with urllib.request.urlopen(proxy_request, timeout=30) as proxy_response:
+        with _app_opener.open(proxy_request, timeout=30) as proxy_response:
             body = proxy_response.read()
             return _proxy_response(body, proxy_response.status, proxy_response.headers)
     except urllib.error.HTTPError as exc:
         body = exc.read()
         return _proxy_response(body, exc.code, exc.headers)
-    except urllib.error.URLError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return jsonify(
             {
                 "ok": False,
-                "error": f"Published app backend is not reachable: {exc.reason}",
+                "error": f"Published app backend is not reachable: {getattr(exc, 'reason', None) or exc}",
                 "project_name": backend["project_name"],
             }
         ), 502
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Hand redirects to the browser: following them here would let an app link reach internal services."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_app_opener = urllib.request.build_opener(_NoRedirects)
+
+
+def _headers_for_app():
+    """Request headers for a generated app, without the credentials that sign in to the builder."""
+    headers = []
+    for key, value in request.headers.items():
+        if key.lower() == "authorization" and value.strip().lower().startswith("basic"):
+            continue
+        if key.lower() == "cookie":
+            cookies = [part.strip() for part in value.split(";")]
+            value = "; ".join(part for part in cookies if part.split("=", 1)[0].strip() != SESSION_COOKIE)
+            if not value:
+                continue
+        headers.append((key, value))
+    return headers
 
 
 def _published_app_backend_for_request(allow_active_fallback=True):
@@ -595,12 +728,23 @@ def serve_published_app(project_name):
 @app.get("/apps/<project_name>/<path:asset_path>")
 def serve_published_asset(project_name, asset_path):
     project_name = sanitize_project_name(project_name)
+    if not project_name or _is_private_asset(asset_path):
+        abort(404)
     return send_from_directory(PUBLISHED_DIR / project_name, asset_path)
 
 
-def _load_project_backend(project_name):
+PRIVATE_ASSET_SUFFIXES = (".py", ".pyc", ".db", ".sqlite", ".sqlite3", ".db-wal", ".sqlite-wal", ".sqlite3-wal")
+
+
+def _is_private_asset(asset_path):
+    """Backend source, databases and hidden files live next to the public files of an app."""
+    parts = asset_path.replace("\\", "/").lower().split("/")
+    return any(part.startswith(".") for part in parts) or parts[-1].endswith(PRIVATE_ASSET_SUFFIXES)
+
+
+def _load_project_backend(project_name, allow_draft=True):
     backend_path = PUBLISHED_DIR / project_name / "backend.py"
-    if not backend_path.exists():
+    if allow_draft and not backend_path.exists():
         backend_path = PROJECTS_DIR / project_name / "backend.py"
     if not backend_path.exists():
         raise FileNotFoundError(backend_path)
@@ -784,10 +928,14 @@ def _chat_job_path(job_id):
 
 
 def _proxy_response(body, status, headers):
-    response_headers = {}
+    response_headers = []
     for key, value in headers.items():
-        if key.lower() not in {"connection", "content-encoding", "content-length", "transfer-encoding"}:
-            response_headers[key] = value
+        if key.lower() in {"connection", "content-encoding", "content-length", "transfer-encoding"}:
+            continue
+        # An app must not replace the builder's own session cookie.
+        if key.lower() == "set-cookie" and value.split("=", 1)[0].strip() == SESSION_COOKIE:
+            continue
+        response_headers.append((key, value))
     return Response(body, status=status, headers=response_headers)
 
 
@@ -825,4 +973,7 @@ def _to_json_safe(value):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=3000, debug=True)
+    host = os.getenv("APP_HOST", "").strip() or "127.0.0.1"
+    # The debugger runs any Python code sent to it, so it is never exposed to the network.
+    debug = _env_flag("FLASK_DEBUG") and host in {"127.0.0.1", "localhost", "::1"}
+    app.run(host=host, port=3000, debug=debug)
