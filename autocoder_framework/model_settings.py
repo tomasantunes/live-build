@@ -8,16 +8,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_PATH = ROOT / "model_settings.json"
 
-ABLITERATION_CHAT_URL = "https://api.abliteration.ai/v1/chat/completions"
-DEEPSEEK_CHAT_URL = "https://api.deepseek.com/chat/completions"
+CHAT_COMPLETION_URLS = {
+    "abliteration": "https://api.abliteration.ai/v1/chat/completions",
+    "deepseek": "https://api.deepseek.com/chat/completions",
+}
 
 # provider: which API the agent calls. api_model: the model id sent to that API.
+# text_only: the model rejects images, so it cannot read screenshots.
 MODEL_CHOICES = {
-    "abliterated-model-large-v2": {"provider": "abliteration", "api_model": "abliterated-model-large-v2"},
+    "abliterated-model-large-v2": {"provider": "abliteration", "api_model": "abliterated-model-large-v2", "text_only": True},
     "abliterated-model": {"provider": "abliteration", "api_model": "abliterated-model"},
     "abliterated-model-large-flash": {"provider": "abliteration", "api_model": "abliterated-model-large-flash"},
     "deepseek-flash": {"provider": "deepseek", "api_model": "deepseek-flash"},
-    "deepseek-v4-pro": {"provider": "deepseek", "api_model": "deepseek-v4-pro"},
+    "deepseek-v4-pro": {"provider": "deepseek", "api_model": "deepseek-v4-pro", "text_only": True},
     "gpt-6.2-astra": {"provider": "openai", "api_model": "gpt-6.2-astra"},
     "gpt-6.2-sol": {"provider": "openai", "api_model": "gpt-6.2-sol"},
     "gpt-6.1-terra": {"provider": "openai", "api_model": "gpt-6.1-terra"},
@@ -78,11 +81,11 @@ def masked_key(value):
 
 
 def active_model_config():
-    """The model the agent should use, or None to keep the .env OpenAI configuration."""
+    """The model chosen in Settings, or the .env OpenAI model when none is chosen."""
     settings = load_settings()
     name = settings["model"]
     if not name:
-        return None
+        return _env_model_config()
 
     choice = MODEL_CHOICES[name]
     api_key = settings["api_keys"].get(name, "")
@@ -96,4 +99,52 @@ def active_model_config():
         "provider": choice["provider"],
         "api_model": choice["api_model"],
         "api_key": api_key,
+        "text_only": bool(choice.get("text_only")),
+        "from_env": False,
+    }
+
+
+def review_model_config(config):
+    """The model for the regression review: OPENAI_REVIEW_MODEL only applies to the .env model."""
+    if config["from_env"]:
+        return _env_model_config("OPENAI_REVIEW_MODEL")
+    return config
+
+
+def vision_model_config(config):
+    """The model that reads screenshots, or None when nothing configured can read images."""
+    if config["from_env"]:
+        return _env_model_config("OPENAI_VISION_MODEL")
+    if not config["text_only"]:
+        return config
+    if os.getenv("OPENAI_VISION_MODEL", "").strip():
+        return _env_model_config("OPENAI_VISION_MODEL")
+    return None
+
+
+def screenshots_error():
+    """Why screenshots cannot be used with the current settings, or an empty string."""
+    config = active_model_config()
+    if vision_model_config(config):
+        return ""
+    return (
+        f"{config['name']} cannot read images. Choose another model in Settings, "
+        "or set OPENAI_VISION_MODEL in .env to read screenshots with an OpenAI model."
+    )
+
+
+def _env_model_config(override=""):
+    name = (
+        (os.getenv(override, "").strip() if override else "")
+        or os.getenv("OPENAI_MODEL", "").strip()
+        or os.getenv("OPENAI_DEFAULT_MODEL", "").strip()
+        or "gpt-4.1-mini"
+    )
+    return {
+        "name": name,
+        "provider": "openai",
+        "api_model": name,
+        "api_key": os.getenv("OPENAI_API_KEY", "").strip(),
+        "text_only": False,
+        "from_env": True,
     }

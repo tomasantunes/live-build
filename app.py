@@ -46,6 +46,13 @@ from autocoder_framework.project_agent import (
 
 import shared_access
 from autocoder_framework import model_settings
+from autocoder_framework.screenshots import (
+    MAX_CHAT_REQUEST_BYTES,
+    MAX_SCREENSHOT_BYTES,
+    MAX_SCREENSHOTS,
+    ScreenshotError,
+    read_screenshots,
+)
 
 try:
     from bson import ObjectId
@@ -65,6 +72,7 @@ _mongo_client = None
 _chat_jobs = {}
 _chat_jobs_lock = threading.Lock()
 CHAT_JOBS_DIR = LOG_DIR / "chat_jobs"
+SCREENSHOTS_ONLY_MESSAGE = "Look at the attached screenshots of the app and fix the problems they show."
 
 
 @app.before_request
@@ -169,7 +177,13 @@ def logout():
 
 @app.get("/")
 def index():
-    return render_template("index.html", projects=list_projects(), auth_user=session.get("auth_user"))
+    return render_template(
+        "index.html",
+        projects=list_projects(),
+        auth_user=session.get("auth_user"),
+        max_screenshots=MAX_SCREENSHOTS,
+        max_screenshot_bytes=MAX_SCREENSHOT_BYTES,
+    )
 
 
 @app.get("/analytics")
@@ -194,6 +208,9 @@ def settings():
             name: model_settings.PROVIDER_LABELS[choice["provider"]]
             for name, choice in model_settings.MODEL_CHOICES.items()
         },
+        text_only_models=[
+            name for name, choice in model_settings.MODEL_CHOICES.items() if choice.get("text_only")
+        ],
         selected_model=saved["model"],
         saved_keys={name: model_settings.masked_key(key) for name, key in saved["api_keys"].items()},
     )
@@ -288,9 +305,21 @@ def _safe_next_url(next_url):
 
 @app.post("/api/chat")
 def chat():
-    payload = request.get_json(silent=True) or {}
+    """Accepts JSON, or multipart form data when screenshots are attached."""
+    if (request.content_length or 0) > MAX_CHAT_REQUEST_BYTES:
+        return jsonify({"ok": False, "error": "The attached screenshots are too large."}), 413
+
+    payload = request.form if request.mimetype == "multipart/form-data" else request.get_json(silent=True) or {}
     project_name = sanitize_project_name(payload.get("project_name", ""))
     message = (payload.get("message") or "").strip()
+    try:
+        screenshots = read_screenshots(request.files.getlist("screenshots"))
+    except ScreenshotError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    if screenshots and (error := model_settings.screenshots_error()):
+        return jsonify({"ok": False, "error": error}), 400
+    if screenshots and not message:
+        message = SCREENSHOTS_ONLY_MESSAGE
 
     if not project_name:
         return jsonify({"ok": False, "error": "Write an app name first."}), 400
@@ -310,7 +339,7 @@ def chat():
 
     thread = threading.Thread(
         target=_run_chat_job,
-        args=(job_id, project_name, message),
+        args=(job_id, project_name, message, screenshots),
         daemon=True,
     )
     thread.start()
@@ -679,13 +708,14 @@ def _analytics_snapshot():
     return {"app_count": len(projects), "mongo": mongo}
 
 
-def _run_chat_job(job_id, project_name, message):
+def _run_chat_job(job_id, project_name, message, screenshots):
     _update_chat_job(job_id, status="running")
     try:
         result = apply_agent_message(
             project_name,
             message,
             on_progress=lambda text: _update_chat_job(job_id, progress=text),
+            screenshots=screenshots,
         )
     except AgentBuildError as exc:
         _update_chat_job(job_id, ok=False, status="failed", error=str(exc))

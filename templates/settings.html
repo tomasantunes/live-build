@@ -117,10 +117,10 @@
           <select id="modelSelect" class="form-select">
             <option value="" {% if not selected_model %}selected{% endif %}>Default from .env (OPENAI_MODEL)</option>
             {% for model in models %}
-              <option value="{{ model }}" {% if model == selected_model %}selected{% endif %}>{{ model }} ({{ provider_labels[model] }})</option>
+              <option value="{{ model }}" {% if model == selected_model %}selected{% endif %}>{{ model }} ({{ provider_labels[model] }}{% if model in text_only_models %}, cannot read screenshots{% endif %})</option>
             {% endfor %}
           </select>
-          <div class="form-text">Used for new requests and for the regression review. Requests already running keep their model.</div>
+          <div class="form-text">Used for new requests, for reading screenshots, and for the regression review. Requests already running keep their model.</div>
         </section>
 
         <section class="settings-panel">
