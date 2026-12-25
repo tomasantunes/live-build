@@ -23,7 +23,7 @@ class ModelRequestError(Exception):
     pass
 
 
-def chat_completion_payload(config, prompt, screenshots, max_output_tokens):
+def chat_completion_payload(config, prompt, screenshots, max_output_tokens, effort=""):
     content = prompt
     if screenshots:
         content = [{"type": "text", "text": prompt}, *chat_image_parts(screenshots)]
@@ -35,11 +35,13 @@ def chat_completion_payload(config, prompt, screenshots, max_output_tokens):
     }
     if max_output_tokens:
         payload["max_tokens"] = max_output_tokens
+    if effort:
+        payload["reasoning_effort"] = effort
     return payload
 
 
-def anthropic_payload(config, prompt, screenshots, max_output_tokens):
-    return {
+def anthropic_payload(config, prompt, screenshots, max_output_tokens, effort=""):
+    payload = {
         "model": config["api_model"],
         "max_tokens": max_output_tokens or ANTHROPIC_MAX_OUTPUT_TOKENS,
         "messages": [
@@ -49,6 +51,9 @@ def anthropic_payload(config, prompt, screenshots, max_output_tokens):
             }
         ],
     }
+    if effort:
+        payload["output_config"] = {"effort": effort}
+    return payload
 
 
 def run_chat_completion(config, payload, timeout_seconds):
@@ -65,11 +70,12 @@ def run_chat_completion(config, payload, timeout_seconds):
         method="POST",
     )
     deadline = time.monotonic() + timeout_seconds
+    idle_timeout = min(STREAM_IDLE_TIMEOUT_SECONDS, timeout_seconds)
     text = []
     details = {"id": None, "status": None, "model": config["api_model"], "usage": None}
 
     try:
-        with urllib.request.urlopen(request, timeout=STREAM_IDLE_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=idle_timeout) as response:
             for raw_line in response:
                 _check_deadline(deadline, label)
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -118,8 +124,9 @@ def run_anthropic(config, payload, timeout_seconds):
 
     label = PROVIDER_LABELS[config["provider"]]
     deadline = time.monotonic() + timeout_seconds
+    idle_timeout = min(STREAM_IDLE_TIMEOUT_SECONDS, timeout_seconds)
     try:
-        with anthropic.Anthropic(api_key=config["api_key"], timeout=STREAM_IDLE_TIMEOUT_SECONDS) as client:
+        with anthropic.Anthropic(api_key=config["api_key"], timeout=idle_timeout) as client:
             with client.messages.stream(**payload) as stream:
                 for _ in stream:
                     _check_deadline(deadline, label)

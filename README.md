@@ -23,4 +23,4 @@ The images are sent to the provider of the model that reads them and are not sav
 
 Before writing code, the agent asks the model whether the request needs API documentation. If it does, the agent searches DuckDuckGo, reads the best pages and gives them to the model. The reply lists the pages it read, or says when it could not read them. To use a specific page, paste its address in the message.
 
-This adds one short model call to every request. Set `API_DOCS_SEARCH=0` in `.env` to turn it off.
+This adds one short model call to every request, with as little reasoning as the model allows. If there is no answer within 30 seconds (`API_DOCS_CHECK_TIMEOUT_SECONDS`), the build goes on without a search. Set `API_DOCS_SEARCH=0` in `.env` to turn it off.

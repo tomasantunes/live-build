@@ -88,6 +88,7 @@ OPENAI_RESPONSES_URL = os.getenv("OPENAI_RESPONSES_URL", "").strip() or "https:/
 MAX_SCREENSHOT_ANALYSIS_CHARS = _env_int("OPENAI_SCREENSHOT_ANALYSIS_MAX_CHARS", 12000)
 MAX_API_DOCS_CHARS = _env_int("API_DOCS_MAX_CHARS", 40000)
 MAX_API_DOCS_REVIEW_CHARS = 12000
+DEFAULT_API_DOCS_CHECK_TIMEOUT_SECONDS = _env_int("API_DOCS_CHECK_TIMEOUT_SECONDS", 30)
 MAX_DOCS_QUERIES = 3
 MAX_DOCS_URLS = 3
 DEFAULT_OPENAI_REQUEST_TIMEOUT_SECONDS = _env_int("OPENAI_REQUEST_TIMEOUT_SECONDS", 45)
@@ -510,15 +511,24 @@ def _look_up_api_docs(project_name, message, target, memory, model_config, scree
         return docs
 
     _report_progress(on_progress, "Checking if API documentation is needed...")
+    notes = []
+    timeout = _env_int("API_DOCS_CHECK_TIMEOUT_SECONDS", DEFAULT_API_DOCS_CHECK_TIMEOUT_SECONDS)
     try:
-        queries, urls = _plan_docs_lookup(
-            project_name, message, target, memory, model_config, screenshot_analysis
+        queries, urls = _run_with_time_limit(
+            timeout,
+            lambda: _plan_docs_lookup(
+                project_name, message, target, memory, model_config, screenshot_analysis, timeout
+            ),
         )
     except (AgentBuildError, json.JSONDecodeError) as exc:
         _log_openai_exchange("api_docs_plan_error", {"project_name": project_name, "error": str(exc)})
-        docs["note"] = "I could not check whether this request needs API documentation, so I did not search for any."
-        return docs
+        queries, urls = [], _message_urls(message)[:MAX_DOCS_URLS]
+        notes.append(
+            "I could not check in time whether this request needs API documentation, so I did not search for any. "
+            "To use a specific page, paste its address in your message."
+        )
     if not queries and not urls:
+        docs["note"] = "\n\n".join(notes)
         return docs
 
     _report_progress(on_progress, f"Reading API documentation: {', '.join([*urls, *queries])}")
@@ -534,7 +544,6 @@ def _look_up_api_docs(project_name, message, target, memory, model_config, scree
         },
     )
 
-    notes = []
     if pages:
         terms = _context_terms(" ".join([*queries, message]))
         limit = max(2000, MAX_API_DOCS_CHARS // len(pages))
@@ -553,9 +562,34 @@ def _look_up_api_docs(project_name, message, target, memory, model_config, scree
     return docs
 
 
-def _plan_docs_lookup(project_name, message, target, memory, model_config, screenshot_analysis):
+def _run_with_time_limit(seconds, function):
+    """Return function(), or raise AgentBuildError after this many seconds even if it is still waiting."""
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = function()
+        except Exception as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "value" not in outcome:
+        raise AgentBuildError(f"There was no answer within {seconds} seconds.")
+    return outcome["value"]
+
+
+def _message_urls(message):
+    urls = [url.rstrip(".,;:!?)]}>'\"") for url in re.findall(r"https?://[^\s<>\"']+", message)]
+    return list(dict.fromkeys(urls))
+
+
+def _plan_docs_lookup(project_name, message, target, memory, model_config, screenshot_analysis, timeout):
     """Ask the model what documentation the request needs. Returns (search queries, urls to read)."""
-    message_urls = [url.rstrip(".,;:!?)]}>'\"") for url in re.findall(r"https?://[^\s<>\"']+", message)]
+    message_urls = _message_urls(message)
     prompt = f"""
 Decide whether a developer needs to read API documentation on the web before doing this request for the web app "{project_name}". You do not write code in this step.
 
@@ -579,7 +613,7 @@ Return JSON only in this shape:
 - Searches go to a public search engine. Name only the API and the technical topic. Never include keys, passwords, personal or business information, or the app's name.
 - urls: only addresses written in the user request that are documentation to read, at most {MAX_DOCS_URLS}.
 """
-    output_text, _ = _run_model_prompt(project_name, model_config, prompt, "api_docs_plan_request")
+    output_text, _ = _run_model_prompt(project_name, model_config, prompt, "api_docs_plan_request", quick_timeout=timeout)
     data = _parse_json_response(output_text)
     if not isinstance(data, dict):
         return [], []
@@ -793,14 +827,23 @@ def _run_model_prompt(
     request_event,
     screenshots=None,
     max_output_tokens=None,
+    quick_timeout=None,
 ):
-    """Send one prompt to the configured model. Returns (answer text, response details)."""
+    """Send one prompt to the configured model. Returns (answer text, response details).
+
+    quick_timeout is for small questions: the model reasons as little as it can, and has
+    this many seconds to answer.
+    """
     if not model_config["api_key"]:
         if model_config["from_env"]:
             raise AgentBuildError("OPENAI_API_KEY is missing. Add it to .env before building apps.")
         raise AgentBuildError(f"There is no API key for {model_config['name']}. Add it in Settings.")
 
     screenshots = screenshots or []
+    effort = model_config["quick_effort"] if quick_timeout else ""
+    timeout = quick_timeout or _env_int(
+        "OPENAI_BACKGROUND_TIMEOUT_SECONDS", DEFAULT_OPENAI_BACKGROUND_TIMEOUT_SECONDS
+    )
     if model_config["provider"] == "openai":
         content = prompt
         if screenshots:
@@ -809,17 +852,25 @@ def _run_model_prompt(
         payload = {"model": model_config["api_model"], "input": content, "background": True}
         if max_output_tokens:
             payload["max_output_tokens"] = max_output_tokens
-        return _run_openai_background_prompt(project_name, model_config["api_key"], payload, request_event)
+        if effort:
+            payload["reasoning"] = {"effort": effort}
+        return _run_openai_background_prompt(
+            project_name,
+            model_config["api_key"],
+            payload,
+            request_event,
+            timeout,
+            cancel_on_timeout=bool(quick_timeout),
+        )
 
     if model_config["provider"] == "anthropic":
         build_payload, run = anthropic_payload, run_anthropic
     else:
         build_payload, run = chat_completion_payload, run_chat_completion
 
-    payload = build_payload(model_config, prompt, screenshots, max_output_tokens)
+    payload = build_payload(model_config, prompt, screenshots, max_output_tokens, effort)
     log_context = {"project_name": project_name, "provider": model_config["provider"]}
     _log_openai_exchange(request_event, {**log_context, "payload": _loggable_payload(payload)})
-    timeout = _env_int("OPENAI_BACKGROUND_TIMEOUT_SECONDS", DEFAULT_OPENAI_BACKGROUND_TIMEOUT_SECONDS)
     try:
         output_text, details = run(model_config, payload, timeout)
     except ModelRequestError as exc:
@@ -831,7 +882,9 @@ def _run_model_prompt(
     return output_text, details
 
 
-def _run_openai_background_prompt(project_name, api_key, request_payload, request_event):
+def _run_openai_background_prompt(
+    project_name, api_key, request_payload, request_event, timeout, cancel_on_timeout=False
+):
     _log_openai_exchange(
         request_event,
         {
@@ -842,7 +895,7 @@ def _run_openai_background_prompt(project_name, api_key, request_payload, reques
     )
 
     response_data = _create_openai_background_response(project_name, api_key, request_payload)
-    response_data = _wait_for_openai_response(project_name, api_key, response_data)
+    response_data = _wait_for_openai_response(project_name, api_key, response_data, timeout, cancel_on_timeout)
     output_text = _extract_response_text(response_data)
     if not output_text:
         raise AgentBuildError(f"OpenAI returned an empty response:\n{json.dumps(response_data, indent=2)}")
@@ -861,18 +914,17 @@ def _create_openai_background_response(project_name, api_key, request_payload):
     return raw_response
 
 
-def _wait_for_openai_response(project_name, api_key, response_data):
+def _wait_for_openai_response(project_name, api_key, response_data, timeout, cancel_on_timeout):
     response_id = response_data.get("id")
     if not response_id:
         return response_data
 
     status = response_data.get("status")
-    deadline = time.monotonic() + _env_int(
-        "OPENAI_BACKGROUND_TIMEOUT_SECONDS",
-        DEFAULT_OPENAI_BACKGROUND_TIMEOUT_SECONDS,
-    )
+    deadline = time.monotonic() + timeout
     while status in {"queued", "in_progress"}:
         if time.monotonic() >= deadline:
+            if cancel_on_timeout:
+                _cancel_openai_response(project_name, api_key, response_id)
             raise AgentBuildError(
                 "OpenAI is still building this app in the background. "
                 f"Response id: {response_id}. Try again or increase OPENAI_BACKGROUND_TIMEOUT_SECONDS."
@@ -887,6 +939,21 @@ def _wait_for_openai_response(project_name, api_key, response_data):
 
     error = response_data.get("error") or response_data.get("incomplete_details") or response_data
     raise AgentBuildError(f"OpenAI response did not complete. Status: {status}. Details:\n{json.dumps(error, indent=2)}")
+
+
+def _cancel_openai_response(project_name, api_key, response_id):
+    """Stop a background response whose answer is no longer needed, so it does not keep costing money."""
+    safe_id = urllib.parse.quote(response_id, safe="")
+    try:
+        _openai_json_request(
+            project_name=project_name,
+            api_key=api_key,
+            url=f"{OPENAI_RESPONSES_URL}/{safe_id}/cancel",
+            method="POST",
+            event_name="response_cancelled",
+        )
+    except AgentBuildError:
+        pass  # Already logged. The build goes on without this answer.
 
 
 def _retrieve_openai_response(project_name, api_key, response_id):

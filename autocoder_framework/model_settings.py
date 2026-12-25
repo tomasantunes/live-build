@@ -17,17 +17,19 @@ CHAT_COMPLETION_URLS = {
 
 # provider: which API the agent calls. api_model: the model id sent to that API.
 # text_only: the model rejects images, so it cannot read screenshots.
+# quick_effort: the lowest reasoning effort the model accepts, for small questions that need
+# a fast answer. abliterated-model-large-v2 accepts "none" but still reasons a little.
 MODEL_CHOICES = {
-    "abliterated-model-large-v2": {"provider": "abliteration", "api_model": "abliterated-model-large-v2", "text_only": True},
-    "abliterated-model": {"provider": "abliteration", "api_model": "abliterated-model"},
-    "abliterated-model-large-flash": {"provider": "abliteration", "api_model": "abliterated-model-large-flash"},
-    "deepseek-flash": {"provider": "deepseek", "api_model": "deepseek-flash"},
-    "deepseek-v4-pro": {"provider": "deepseek", "api_model": "deepseek-v4-pro", "text_only": True},
-    "gpt-6.2-astra": {"provider": "openai", "api_model": "gpt-6.2-astra"},
-    "gpt-6.2-sol": {"provider": "openai", "api_model": "gpt-6.2-sol"},
-    "gpt-6.1-terra": {"provider": "openai", "api_model": "gpt-6.1-terra"},
-    "gpt-6-luna": {"provider": "openai", "api_model": "gpt-6-luna"},
-    "opus5.5": {"provider": "anthropic", "api_model": "claude-opus-5-5"},
+    "abliterated-model-large-v2": {"provider": "abliteration", "api_model": "abliterated-model-large-v2", "text_only": True, "quick_effort": "none"},
+    "abliterated-model": {"provider": "abliteration", "api_model": "abliterated-model", "quick_effort": "none"},
+    "abliterated-model-large-flash": {"provider": "abliteration", "api_model": "abliterated-model-large-flash", "quick_effort": "none"},
+    "deepseek-flash": {"provider": "deepseek", "api_model": "deepseek-flash", "quick_effort": "none"},
+    "deepseek-v4-pro": {"provider": "deepseek", "api_model": "deepseek-v4-pro", "text_only": True, "quick_effort": "none"},
+    "gpt-6.2-astra": {"provider": "openai", "api_model": "gpt-6.2-astra", "quick_effort": "low"},
+    "gpt-6.2-sol": {"provider": "openai", "api_model": "gpt-6.2-sol", "quick_effort": "low"},
+    "gpt-6.1-terra": {"provider": "openai", "api_model": "gpt-6.1-terra", "quick_effort": "none"},
+    "gpt-6-luna": {"provider": "openai", "api_model": "gpt-6-luna", "quick_effort": "none"},
+    "opus5.5": {"provider": "anthropic", "api_model": "claude-opus-5-5", "quick_effort": "low"},
 }
 
 PROVIDER_LABELS = {
@@ -100,6 +102,7 @@ def active_model_config():
         "api_model": choice["api_model"],
         "api_key": api_key,
         "text_only": bool(choice.get("text_only")),
+        "quick_effort": choice["quick_effort"],
         "from_env": False,
     }
 
@@ -146,5 +149,7 @@ def _env_model_config(override=""):
         "api_model": name,
         "api_key": os.getenv("OPENAI_API_KEY", "").strip(),
         "text_only": False,
+        # Other models may reject the setting, so it is only sent to the ones listed above.
+        "quick_effort": MODEL_CHOICES.get(name, {}).get("quick_effort", ""),
         "from_env": True,
     }

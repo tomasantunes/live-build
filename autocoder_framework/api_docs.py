@@ -10,6 +10,7 @@ import re
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from html.parser import HTMLParser
 
 import requests
@@ -25,6 +26,10 @@ HEADERS = {
 }
 CONNECT_AND_READ_TIMEOUT = (5, 10)
 PAGE_DEADLINE_SECONDS = 20
+# For all searches and pages of a request. What is not ready by then is left out.
+LOOKUP_DEADLINE_SECONDS = 40
+# DuckDuckGo refuses searches that arrive together.
+SECONDS_BETWEEN_SEARCHES = 1
 MAX_PAGE_BYTES = 3 * 1024 * 1024
 MAX_REDIRECTS = 5
 RESULTS_PER_QUERY = 4
@@ -44,18 +49,24 @@ def find_docs(queries, urls=()):
 
     Returns (pages, problems): pages are {"url", "title", "text"}, problems are short texts.
     """
+    deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     pages, problems = [], []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        searches = [(query, pool.submit(search, query)) for query in queries]
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
         groups = [([{"url": url, "title": url}], 1, url) for url in urls]
-        for query, future in searches:
+        downloads = {url: pool.submit(read_page, url) for url in urls}
+        for index, query in enumerate(queries):
+            if index:
+                time.sleep(SECONDS_BETWEEN_SEARCHES)
             try:
-                groups.append((future.result(), PAGES_PER_QUERY, query))
+                results = pool.submit(search, query).result(timeout=max(0, deadline - time.monotonic()))
+            except FutureTimeoutError:
+                problems.append(f"{query}: the search took too long")
+                continue
             except DocsError as exc:
                 problems.append(f"{query}: {exc}")
-
-        downloads = {}
-        for results, _, _ in groups:
+                continue
+            groups.append((results, PAGES_PER_QUERY, query))
             for result in results:
                 if result["url"] not in downloads:
                     downloads[result["url"]] = pool.submit(read_page, result["url"])
@@ -70,14 +81,16 @@ def find_docs(queries, urls=()):
                     found += 1
                     continue
                 try:
-                    text = downloads[result["url"]].result()
-                except DocsError:
+                    text = downloads[result["url"]].result(timeout=max(0, deadline - time.monotonic()))
+                except (DocsError, FutureTimeoutError):
                     continue
                 used.add(result["url"])
                 found += 1
                 pages.append({**result, "text": text})
             if not found:
                 problems.append(f"{label}: no readable page was found")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # Do not wait for pages that are too slow.
     return pages, problems
 
 
@@ -120,6 +133,8 @@ def read_page(url):
         try:
             for _ in range(MAX_REDIRECTS + 1):
                 _check_url(url)
+                if time.monotonic() > deadline:
+                    raise DocsError("the page took too long to download")
                 with session.get(
                     url,
                     headers=HEADERS,
